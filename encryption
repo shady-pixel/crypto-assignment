@@ -1,0 +1,55 @@
+import secrets
+import ascon
+import struct
+import base64
+from nacl.public import PrivateKey, Box
+from nacl.signing import SigningKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+
+class User:
+    def __init__(self, name):
+        self.name = name
+        self.enc_private = PrivateKey.generate() #Diffie-Hellman (Curve25519) private key generation
+        self.enc_public = self.enc_private.public_key #Diffie-Hellman (Curve25519) public key generation
+        self.sign_private = SigningKey.generate() #Ed25519 key generation to sign
+        self.sign_public = self.sign_private.verify_key #Ed25519 key generation to verify
+
+def derive_kek(shared_secret): #deriving key encryption key from shared secret
+    return HKDF(algorithm=hashes.SHA256(), length=16, salt=None, info=b"ascon_key").derive(shared_secret)
+
+def encrypt_to_txt(sender, recipients, input_path, output_path):
+    with open(input_path, "rb") as f: #open file to read the plaintext
+        plaintext = f.read()
+
+    dek = secrets.token_bytes(16) #generate random data encryption key
+    file_nonce = secrets.token_bytes(16) #generate random nonce
+    ciphertext = ascon.encrypt(dek, file_nonce, b"plaintext_ad", plaintext, "Ascon-128") #encrypt plaintext using Ascon
+
+    #preparing file metadata structure
+    recipient_header = struct.pack(">H", len(recipients)) #2 bytes are allocated to store number of recipients (done with the help of AI)
+    for r in recipients:
+        box = Box(sender.enc_private, r.enc_public) #shared secret creation
+        kek = derive_kek(box.shared_key()) #Key encryption key derivation based on shared secret
+        wrapped_dek = ascon.encrypt(kek, b"\x00"*16, b"key-wrap", dek, "Ascon-128") #DEK encryption for secure sending
+        name_bytes = r.name.encode() #encode Unicode string to UTF-8 bytes
+        #done with the help of AI)
+        recipient_header += struct.pack(">H", len(name_bytes)) + name_bytes #[nameLen][name] structure is added to the header
+        recipient_header += struct.pack(">H", len(wrapped_dek)) + wrapped_dek #[wrappedKeyLen][wrappedKey] structure is added to the header
+        #end of the help of AI
+
+    signed_payload = file_nonce + recipient_header #concatenating file nonce and recipient header
+    signature = sender.sign_private.sign(signed_payload).signature #signs only file header
+    package = signature + signed_payload + ciphertext #file content
+    with open(output_path, "wb") as f: #open file to write all data (package) to the file in binary mode
+        f.write(base64.b64encode(package))
+
+#users creation
+alice = User("Alice")
+bob = User("Bob")
+eve = User("Eve")
+with open("message.txt", "w") as f:
+  f.write("Happy New Year 2026") #creating and writing to the file to encrypt
+
+encrypt_to_txt(alice, [alice, bob], "message.txt", "encrypted.txt")
+print("Encryption complete.")
