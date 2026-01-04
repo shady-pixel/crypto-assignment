@@ -1,0 +1,68 @@
+import ascon
+import struct
+import base64
+from nacl.public import Box
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+
+def derive_kek(shared_secret: bytes):
+    return HKDF(algorithm=hashes.SHA256(),length=16,salt=None,info=b"ascon_key").derive(shared_secret) #deriving KEK from shared secret to recover DEK
+
+def decrypt_from_txt(recipient, sender_sign_pub, sender_enc_pub, input_path, output_path):
+    with open(input_path, "rb") as f: #open file to read its encrypted binary data
+        encoded_data = f.read()
+
+    data = base64.b64decode(encoded_data)
+    if len(data) < 82:
+      raise ValueError("File is too short or corrupted.")  #minimal acceptable length of file header (signtature(64)+nonce(16)+num of recipients(2)) is 82 bytes
+    signature = data[:64] #get signature from the header
+    file_nonce = data[64:80] #get nonce from the header
+    num_recipients = struct.unpack(">H", data[80:82])[0] #get number of recipients from the header
+
+    #recipient's name and DEK extraction
+    current_pos = 82 #cursor is set where the users information begins
+    target_wrapped_dek = None
+
+    #made with the help of AI
+    for _ in range(num_recipients): #iterates for every recipient mentioned when the file was ecnrypted
+        n_len = struct.unpack(">H", data[current_pos:current_pos+2])[0] #determine the recipient's name length
+        current_pos += 2 #offset the cursor by 2 as 2 bytes are allocated to store name length value
+        name = data[current_pos:current_pos+n_len].decode() #get recipient's name
+        current_pos += n_len #set the cursor where the name ends
+
+        d_len = struct.unpack(">H", data[current_pos:current_pos+2])[0] #determine the KEK length
+        current_pos += 2 #offset the cursor by 2 as 2 bytes are allocated to store KEK length value
+        wrapped = data[current_pos:current_pos+d_len] #get KEK
+        current_pos += d_len #set the cursor where KEK ends
+
+        #[name][wrapped] structure is extracted from the header, if extracted name and recipient's name match, wrapped DEK is recorded
+        if name == recipient.name:
+            target_wrapped_dek = wrapped
+    #end of the help of AI
+
+    if not target_wrapped_dek: #if all recipients are checked and there is no recorded DEK, it means that the user isn't authorized to decrypt the file
+        raise ValueError(f"User '{recipient.name}' is not an authorized recipient.")
+
+    #signature verification
+    header_end = current_pos
+    sender_sign_pub.verify(data[64:header_end], signature)
+
+    #derive KEK and unwrap DEK
+    box = Box(recipient.enc_private, sender_enc_pub) #shared key recovery
+    kek = derive_kek(box.shared_key()) #Key encryption key derivation from shared secret
+    #print(kek.hex())
+    dek = ascon.decrypt(kek, b"\x00"*16, b"key-wrap", target_wrapped_dek, "Ascon-128")
+    if dek is None:
+      raise ValueError("Possible key mismatch!") #raises when Ascon authentication tag fails verification
+
+    ciphertext = data[header_end:] #ciphertext is everything what comes after the end of header
+    plaintext = ascon.decrypt(dek, file_nonce, b"plaintext_ad", ciphertext, "Ascon-128") #decrypt ciphertext
+    #if tag authentication fails, the output of .decrypt funciton is None
+    if plaintext is None:
+        raise ValueError("Integrity error!") #raises when Ascon authentication tag fails verification
+
+    with open(output_path, "wb") as f:
+        f.write(plaintext)
+    print(f"Decryption successful. Saved to: {output_path}")
+
+decrypt_from_txt(alice, alice.sign_public, alice.enc_public, "encrypted.txt", "decrypted.txt")
